@@ -160,9 +160,10 @@ USE_TZ = True
 # User uploaded files
 MEDIA_URL = 'media/'
 MEDIA_ROOT = FILEASSETS_DIR / 'media'
+
 # CSS, JavaScript, Images
 STATIC_URL = 'static/'
-
+STATIC_ROOT = BASE_DIR / 'staticfiles'
 
 #########################################
 #               USER
