@@ -139,7 +139,7 @@ class TransferTests(APITestCase):
         self.assertEqual(response.status_code, status.HTTP_400_BAD_REQUEST)
 
     def test_kyc_enforcement(self):
-        """Test that a Tier 2 user can send ₦100,000 (which a Tier 1 user cannot)."""
+        """Test that a Tier 2 user can send $100,000 (which a Tier 1 user cannot)."""
         self.sender.kyc_tier = User.KYCTier.TIER_2 # type: ignore
         self.sender_account.balance = Decimal("500000.00")
         self.sender.save()

@@ -27,7 +27,7 @@ def send_transaction_email(sender, instance, created, **kwargs):
 
                 send_mail(
                     subject="Credit Alert",
-                    message=f"Dear {receiver_user.first_name},\n\nYour account {trx.account.number} has been credited with ₦{trx.amount:,.2f} from {sender_name}.\n\nYour new balance is ₦{trx.account.balance:,.2f}.",
+                    message=f"Dear {receiver_user.first_name},\n\nYour account {trx.account.number} has been credited with ${trx.amount:,.2f} from {sender_name}.\n\nYour new balance is ${trx.account.balance:,.2f}.",
                     from_email=f"Gordon's Ledger <{settings.DEFAULT_FROM_EMAIL}>",
                     recipient_list=[receiver_user.email],
                     fail_silently=True, # Don't crash the transfer if the email fails

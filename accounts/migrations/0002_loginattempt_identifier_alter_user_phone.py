@@ -19,6 +19,6 @@ class Migration(migrations.Migration):
         migrations.AlterField(
             model_name='user',
             name='phone',
-            field=models.CharField(max_length=15, unique=True, validators=[accounts.models.validate_ng_phone]),
+            field=models.CharField(max_length=15, unique=True),
         ),
     ]

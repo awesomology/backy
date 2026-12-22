@@ -1,7 +1,6 @@
 # accounts/admin.py
 
 import random
-
 from django import forms
 from django.contrib import admin, messages
 from django.shortcuts import render
@@ -10,7 +9,7 @@ from django.utils.html import format_html
 from decimal import Decimal
 from django.db import transaction as db_transaction
 from django.contrib.auth.admin import UserAdmin
-from .models import Beneficiary, NewsletterSubscriber, User, Account, EmailVerificationToken, Transaction, LoginAttempt, KYCDocument, OTPVerification
+from .models import User, Account, Beneficiary, EmailVerificationToken, Transaction, Transfer, LoginAttempt, NewsletterSubscriber, Notice, KYCDocument, OTPVerification
 
 # Register your models here.
 
@@ -115,7 +114,7 @@ class CreditAccountForm(forms.Form):
 
 @admin.register(Account)
 class AccountAdmin(admin.ModelAdmin):
-    list_display = ('number', 'user', 'balance', 'created_at')
+    list_display = ('number', 'user', 'balance', 'account_type', 'created_at')
     search_fields = ('number', 'user__email', 'user__first_name', 'user__last_name')
     actions = ['credit_account']
 
@@ -152,7 +151,7 @@ class AccountAdmin(admin.ModelAdmin):
                         self.message_user(request, f"Failed to credit {account.number}: {str(e)}", messages.ERROR)
                         continue
 
-                self.message_user(request, f"Successfully credited ₦{amount} to {success_count} account(s).", messages.SUCCESS)
+                self.message_user(request, f"Successfully credited ${amount} to {success_count} account(s).", messages.SUCCESS)
                 return None
         else:
             form = CreditAccountForm()
@@ -163,6 +162,32 @@ class AccountAdmin(admin.ModelAdmin):
             "action_checkbox": "selected",
         })
 
+@admin.register(Notice)
+class NoticeAdmin(admin.ModelAdmin):
+    list_display = ('user', 'title', 'is_active', 'on_dashboard', 'target_tiers', 'created_at')
+    list_editable = ('is_active', 'on_dashboard')
+    list_filter = ('is_active', 'on_dashboard')
+    search_fields = ('user__email', 'title', 'message')
+    actions = ['duplicate_notices']
+
+    @admin.action(description="Duplicate selected notices")
+    def duplicate_notices(modeladmin, request, queryset):
+        for notice in queryset:
+            new_notice = Notice.objects.create(
+                user=notice.user,
+                code=notice.code if notice.code else None,
+                title=notice.title,
+                message=notice.message,
+                notice_type=notice.notice_type,
+                action_text=notice.action_text,
+                action_url=notice.action_url,
+                on_dashboard=notice.on_dashboard,
+                is_active=notice.is_active,
+                target_tiers=notice.target_tiers,
+            )
+
+        modeladmin.message_user(request, f"Duplicated {queryset.count()} notice(s).")
+
 # admin.site.register(Account)
 admin.site.register(Beneficiary)
 admin.site.register(EmailVerificationToken)
@@ -170,3 +195,4 @@ admin.site.register(LoginAttempt)
 admin.site.register(NewsletterSubscriber)
 admin.site.register(OTPVerification)
 admin.site.register(Transaction)
+admin.site.register(Transfer)

@@ -1,6 +1,8 @@
 # accounts/models.py
 
 
+import random
+
 from django.db import models
 from django.db.models import Sum
 from django.contrib.auth.models import AbstractUser, BaseUserManager
@@ -15,22 +17,24 @@ from django.utils import timezone
 
 # Create your models here.
 
-def validate_ng_phone(value):
-    # Remove any spaces or dashes
-    clean_value = value.replace(" ", "").replace("-", "")
+# def validate_ng_phone(value):
+#     # Remove any spaces or dashes
+#     clean_value = value.replace(" ", "").replace("-", "")
 
-    # If it starts with +234, replace it with 0
-    if clean_value.startswith("+234"):
-        clean_value = "0" + clean_value[4:]
-    # If it starts with 234, replace it with 0
-    elif clean_value.startswith("234"):
-        clean_value = "0" + clean_value[3:]
+#     # If it starts with +234, replace it with 0
+#     if clean_value.startswith("+234"):
+#         clean_value = "0" + clean_value[4:]
+#     # If it starts with 234, replace it with 0
+#     elif clean_value.startswith("234"):
+#         clean_value = "0" + clean_value[3:]
+#     else:
+#         clean_value = clean_value
 
-    # Now ensure it's exactly 11 digits and starts with 0
-    if not clean_value.startswith("0") or len(clean_value) != 11 or not clean_value.isdigit():
-        raise ValidationError("Phone number must be 11 digits, starting with 0 (or +234).")
+#     # Now ensure it's exactly 11 digits and starts with 0
+#     if not clean_value.startswith("0") or len(clean_value) != 11 or not clean_value.isdigit():
+#         raise ValidationError("Phone number must be 11 digits, starting with 0 (or +234).")
 
-    return clean_value
+#     return clean_value
 
 ####################################################
 #                    USER
@@ -89,8 +93,9 @@ class User(AbstractUser):
     phone = models.CharField(
         max_length=15,
         unique=True,
-        validators=[validate_ng_phone],
+        # validators=[validate_ng_phone],
     )
+    profile_pic = models.ImageField(upload_to='profile_pics/', null=True, blank=True)
     bio = models.TextField(blank=True)
 
     # Store PINs as hashes, never plaintext. This field holds the hash.
@@ -144,11 +149,11 @@ class User(AbstractUser):
         
         return total or Decimal('0.00')
 
-    def save(self, *args, **kwargs):
-        # Normalize the phone number before saving
-        if self.phone:
-            self.phone = validate_ng_phone(self.phone)
-        super().save(*args, **kwargs)
+    # def save(self, *args, **kwargs):
+    #     # Normalize the phone number before saving
+    #     if self.phone:
+    #         self.phone = validate_ng_phone(self.phone)
+    #     super().save(*args, **kwargs)
 
     def __str__(self):
         return self.email
@@ -160,7 +165,7 @@ class Account(models.Model):
     class AccountType(models.TextChoices):
         SAVINGS = "savings", "Savings Account"
         CURRENT = "current", "Current Account"
-        FIXED_DEPOSIT = "fixed_deposit", "Fixed Deposit"
+        FIXED_DEPOSIT = "fixed", "Fixed Deposit"
 
     
     user = models.ForeignKey(User, on_delete=models.PROTECT, related_name="accounts")
@@ -169,9 +174,18 @@ class Account(models.Model):
         choices=AccountType.choices,
         default=AccountType.SAVINGS,
     )
-    number = models.CharField(max_length=10, unique=True)
+    number = models.CharField(max_length=10, unique=True, blank=True)
     balance = models.DecimalField(max_digits=14, decimal_places=2, default=Decimal("0.00"))
+    is_active = models.BooleanField(default=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('user', 'account_type')
+
+    def save(self, *args, **kwargs):
+        if not self.number:
+            self.number = str(random.randint(1000000000, 9999999999))
+        super().save(*args, **kwargs)
 
     def __str__(self) -> str:
         return f"{self.user.first_name} {self.user.last_name} - {self.user.email} -> {self.account_type.capitalize()}"
@@ -207,7 +221,7 @@ class Transaction(models.Model):
     balance_before = models.DecimalField(max_digits=14, decimal_places=2)
     balance_after = models.DecimalField(max_digits=14, decimal_places=2)
     
-    created_at = models.DateTimeField(auto_now_add=True)
+    created_at = models.DateTimeField(default=timezone.now, editable=True)
 
     class Meta:
         # This guarantees no two transactions for the same account can have the same sequence number
@@ -231,11 +245,67 @@ class Transaction(models.Model):
                 
         super().save(*args, **kwargs)
 
-    def __str__(self):
+    def __str__(self): # type: ignore
         if self.transaction_type == self.TransactionType.TRANSFER_IN or self.transaction_type == self.TransactionType.DEPOSIT:
-            return f"{self.transaction_type.capitalize()} to {self.account.user.first_name} {self.account.user.last_name} - {self.amount} - {self.status.capitalize()}"
-        else:
-            return f"{self.transaction_type.capitalize()} from {self.account.user.first_name} {self.account.user.last_name} - {self.amount} - {self.status.capitalize()}"
+            if self.counterparty_account:
+                return f"{self.transaction_type.capitalize()} to {self.account.user.first_name} {self.account.user.last_name} from {self.counterparty_account.user.first_name} {self.counterparty_account.user.last_name} - {self.amount} - {self.status.capitalize()}"
+            return f"{self.transaction_type.capitalize()} to {self.account.user.first_name} {self.account.user.last_name} - {self.amount} - {self.status.capitalize()}" # type: ignore
+        elif self.transaction_type == self.TransactionType.TRANSFER_OUT or self.transaction_type == self.TransactionType.WITHDRAWAL and self.counterparty_account:
+            if self.counterparty_account:
+                return f"{self.transaction_type.capitalize()} from {self.account.user.first_name} {self.account.user.last_name} to {self.counterparty_account.user.first_name} {self.counterparty_account.user.last_name} - {self.amount} - {self.status.capitalize()}" # type: ignore
+            return f"{self.transaction_type.capitalize()} from {self.account.user.first_name} {self.account.user.last_name} - {self.amount} - {self.status.capitalize()}" # type: ignore
+
+class Transfer(models.Model):
+    class Status(models.TextChoices):
+        PENDING = "pending", "Pending"
+        SUCCESS = "success", "Success"
+        FAILED = "failed", "Failed"
+
+    class Stamp(models.TextChoices):
+        UNINITIALIZED = "uninitialized", "Uninitialized"
+        SENT = "sent", "Sent"
+        PENDING = "pending", "Pending"
+        SUCCESS = "success", "Success"
+
+    sequence_number = models.PositiveIntegerField(editable=False) 
+
+    # Which account is this affecting?
+    account = models.ForeignKey('Account', on_delete=models.PROTECT, related_name="transfer")
+    
+    # Optional: If it's a transfer, link to the other account
+    counterparty_name = models.CharField(max_length=255, null=True, blank=True)
+    counterparty_number = models.CharField(max_length=255, null=True, blank=True)
+    
+    amount = models.DecimalField(max_digits=14, decimal_places=2)
+    status = models.CharField(max_length=20, choices=Status.choices, default=Status.PENDING)
+    stamp = models.CharField(max_length=20, choices=Stamp.choices, default=Stamp.UNINITIALIZED)
+    
+    created_at = models.DateTimeField(default=timezone.now, editable=True)
+
+    class Meta:
+        # This guarantees no two transactions for the same account can have the same sequence number
+        constraints = [
+            models.UniqueConstraint(
+                fields=['account', 'sequence_number'], 
+                name='unique_transfer_sequence_per_account'
+            )
+        ]
+
+    # Override the save method to auto-generate the sequence number
+    def save(self, *args, **kwargs):
+        if not self.sequence_number:
+            # Find the highest sequence number for this specific account
+            last_transaction = Transfer.objects.filter(account=self.account).order_by('-sequence_number').first()
+            
+            if last_transaction:
+                self.sequence_number = last_transaction.sequence_number + 1
+            else:
+                self.sequence_number = 1 # First transaction for this account
+                
+        super().save(*args, **kwargs)
+
+    def __str__(self): # type: ignore
+        return f"{self.account.user.first_name} {self.account.user.last_name} (Initiator) and {self.counterparty_name} (Counterparty)"
 
 class Beneficiary(models.Model):
     user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="beneficiaries")
@@ -283,11 +353,10 @@ class KYCDocument(models.Model):
         verbose_name = 'KYC Document'
 
     def get_secure_url(self):
-        # Points to a view we are about to create
         return reverse('secure-kyc-file', kwargs={'document_id': self.id}) # type: ignore
 
 class LoginAttempt(models.Model):
-    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="login_attempts")
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="login_attempts", null=True, blank=True)
     identifier = models.CharField(max_length=100, blank=True)
     ip_address = models.GenericIPAddressField(null=True, blank=True)
     device_info = models.CharField(max_length=255, blank=True) # e.g., "iPhone 14 - Chrome"
@@ -375,3 +444,41 @@ class NewsletterSubscriber(models.Model):
 
     def __str__(self):
         return self.email
+
+class Notice(models.Model):
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="notice", blank=True, null=True)
+    code = models.CharField(max_length=50, null=True, blank=True)
+    title = models.CharField(max_length=255)
+    message = models.TextField()
+    notice_type = models.CharField(default="broadcast", max_length=50)
+    action_text = models.CharField(max_length=100, blank=True, null=True, help_text="e.g., 'Verify Now'")
+    action_url = models.CharField(max_length=255, blank=True, null=True, help_text="e.g., '/kyc' or 'https://external.com'")
+    is_active = models.BooleanField(default=True)
+    on_dashboard = models.BooleanField(default=True)
+
+    # NEW: empty list = all tiers, otherwise only these tiers see it
+    # e.g. ["TIER_1"] or ["TIER_1", "TIER_2"]
+    target_tiers = models.JSONField(default=list, blank=True, help_text="e.g. ['TIER_1'] or ['TIER_1', 'TIER_2']")
+    
+    created_at = models.DateTimeField(default=timezone.now, editable=True)
+
+    class Meta:
+        ordering = ['-created_at']
+        # one kyc_prompt per user, global ones can repeat
+        constraints = [
+            models.UniqueConstraint(
+                fields=["user", "code"],
+                name="unique_user_notice_code"
+            )
+        ]
+
+    def __str__(self):
+        return self.title
+
+class UserNoticeStatus(models.Model):
+    user = models.ForeignKey(settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name="notice_status")
+    notice = models.ForeignKey(Notice, on_delete=models.CASCADE)
+    is_read = models.BooleanField(default=False)
+
+    class Meta:
+        unique_together = ('user', 'notice')

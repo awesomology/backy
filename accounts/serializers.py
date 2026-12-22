@@ -1,5 +1,5 @@
 from rest_framework import serializers
-from .models import Account, Transaction, KYCDocument, Beneficiary
+from .models import Account, Transaction, Transfer, KYCDocument, Beneficiary, Notice
 
 class TransactionSerializer(serializers.ModelSerializer):
     # This pulls the account number from the related Account model
@@ -36,10 +36,10 @@ class TransactionSerializer(serializers.ModelSerializer):
         return "N/A" # For deposits or withdrawals
 
     def get_counterparty_name(self, obj):
-        if obj.counterparty_account:
+        if obj.counterparty_account and obj.counterparty_account.user:
             user = obj.counterparty_account.user
             return f"{user.first_name} {user.last_name}"
-        return "Bank / ATM"
+        return "Deposit"
 
 class KYCDocumentSerializer(serializers.ModelSerializer):
     file = serializers.FileField(write_only=True, required=True)
@@ -75,3 +75,16 @@ class BeneficiarySerializer(serializers.ModelSerializer):
         model = Beneficiary
         fields = ['id', 'name', 'account_number']
         read_only_fields = ['id']
+
+class NoticeSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Notice
+        fields = ['id', 'title', 'message', 'notice_type', 'action_text', 'action_url', 'on_dashboard']
+
+class TransferSerializer(serializers.ModelSerializer):
+    account_number = serializers.CharField(source='account.number', read_only=True)
+    account_fname = serializers.CharField(source='account.user.first_name', read_only=True)
+    account_lname = serializers.CharField(source='account.user.last_name', read_only=True)
+    class Meta:
+        model = Transfer
+        fields = ['account_number', 'account_fname', 'account_lname', 'counterparty_name', 'counterparty_number', 'amount', 'status']

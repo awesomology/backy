@@ -1,17 +1,19 @@
 # accounts/views.py
 
 import secrets
-from datetime import timedelta
-from django.db.models import Q
+from datetime import timedelta, datetime
+from calendar import monthrange
+from django.db.models import Q, Sum
 from django.shortcuts import render
 from django.utils import timezone
 from rest_framework import status, generics, serializers, mixins
 from rest_framework.authentication import SessionAuthentication
-from rest_framework.views import APIView
-from rest_framework.response import Response
 from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
 from rest_framework_simplejwt.authentication import JWTAuthentication
 from rest_framework_simplejwt.tokens import RefreshToken, AccessToken
+from rest_framework.throttling import AnonRateThrottle
+from rest_framework.views import APIView
 from django.contrib.auth import authenticate
 from django.core.mail import EmailMessage, send_mail
 from django.core.exceptions import ValidationError
@@ -21,8 +23,10 @@ from django.db import transaction as db_transaction
 from decimal import Decimal
 import random
 import uuid
-from .models import NewsletterSubscriber, User, Account, Beneficiary, EmailVerificationToken, LoginAttempt, KYCDocument, Transaction, OTPVerification, validate_ng_phone
-from .serializers import BeneficiarySerializer, TransactionSerializer, KYCDocumentSerializer
+from .models import (User, Account, Beneficiary, EmailVerificationToken, KYCDocument, LoginAttempt, NewsletterSubscriber, Notice, Transaction, Transfer, OTPVerification,
+                    #   validate_ng_phone
+                    )
+from .serializers import BeneficiarySerializer, TransactionSerializer, TransferSerializer, KYCDocumentSerializer, NoticeSerializer
 
 # Create your views here.
 
@@ -31,9 +35,9 @@ from .serializers import BeneficiarySerializer, TransactionSerializer, KYCDocume
 ##############################################
 def process_pin_reset_request(identifier):
     """Helper to normalize identifier and find the user."""
-    if identifier and (identifier.startswith('+') or identifier.startswith('234') or identifier.startswith('0')):
+    if identifier and identifier.isdigit() and len(identifier) <= 15 and (identifier.startswith('+') or identifier.startswith('234') or identifier.startswith('0')):
         try:
-            identifier = validate_ng_phone(identifier)
+            identifier = identifier
         except:
             pass
     return User.objects.filter(Q(email=identifier) | Q(phone=identifier)).first()
@@ -43,7 +47,7 @@ def send_reset_otp(user, purpose, subject, message_prefix):
     try:
         otp_obj = OTPVerification.generate_otp_code(user, purpose, payload={})
     except ValidationError as e:
-        return
+        return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
     send_mail(
         subject=subject,
@@ -53,10 +57,13 @@ def send_reset_otp(user, purpose, subject, message_prefix):
         fail_silently=False,
     )
 
-def validate_and_set_new_pin(user, otp_code, purpose, new_pin, pin_length, pin_type:str):
+def validate_and_set_new_pin(user, otp_code, purpose, new_pin, confirm_pin, pin_length, pin_type:str):
     """Helper to validate fields and set new account or transaction pin"""
     if len(str(new_pin)) != int(pin_length):
-        raise ValidationError({"error": f"PIN must be {pin_length} digits."})
+        raise ValidationError(f"PIN must be {pin_length} digits.")
+
+    if new_pin != confirm_pin:
+        raise ValidationError("The new and confirm pins don't match.")
     
     otp_obj = OTPVerification.objects.filter(
         user=user,
@@ -66,10 +73,10 @@ def validate_and_set_new_pin(user, otp_code, purpose, new_pin, pin_length, pin_t
     ).order_by('-created_at').first()
 
     if not otp_obj:
-        raise ValidationError({"error": "No valid pending OTP found, or it has expired."})
+        raise ValidationError("No valid pending OTP found, or it has expired.")
 
     if otp_obj.code != otp_code:
-        raise ValidationError({"error": "Invalid OTP."})
+        raise ValidationError("Invalid OTP.")
 
     otp_obj.is_used = True
     otp_obj.save()
@@ -81,6 +88,9 @@ def validate_and_set_new_pin(user, otp_code, purpose, new_pin, pin_length, pin_t
 
     user.save()
 
+##############################################
+#             View Classes
+##############################################
 class SignupView(APIView):
     def post(self, request):
         email = request.data.get('email')
@@ -93,9 +103,15 @@ class SignupView(APIView):
         # 1. Validate required fields
         if not all([email, first_name, last_name, phone, account_pin, transaction_pin]):
             return Response({"error": "All fields are required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if len(phone) > 15:
+            return Response({"error": "Invalid phone number."}, status=status.HTTP_400_BAD_REQUEST)
         
         if len(account_pin) != 6 or len(transaction_pin) != 4:
             return Response({"error": "Invalid PIN lengths. Account PIN must be 6 digits, Transaction PIN 4."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not account_pin.isdigit() or not transaction_pin.isdigit():
+            return Response({"error": "Account and Transaction PINs must be digits."}, status=status.HTTP_400_BAD_REQUEST)
 
         if User.objects.filter(email=email).exists() or User.objects.filter(phone=phone).exists():
             return Response({"error": "User with this email or phone already exists."}, status=status.HTTP_400_BAD_REQUEST)
@@ -117,7 +133,7 @@ class SignupView(APIView):
                 token_obj = EmailVerificationToken.objects.create(user=user)
 
                 # 2. Send the email
-                verification_link = f"http://localhost:3000/verify-email?token={token_obj.token}"
+                verification_link = f"http://localhost:5173/verify-email?token={token_obj.token}"
                 send_mail(
                     subject="Verify your Bank Account",
                     message=f"Welcome! Please verify your email by clicking here: {verification_link}",
@@ -133,7 +149,7 @@ class SignupView(APIView):
 
                 # Create their first Account (Generate a mock 10-digit account number)
                 acc_number = str(random.randint(1000000000, 9999999999))
-                Account.objects.create(user=user, number=acc_number)
+                Account.objects.create(user=user, account_type=Account.AccountType.SAVINGS, number=acc_number)
 
             return Response({"message": "User created. Please check your email to verify."}, status=status.HTTP_201_CREATED)
         except Exception as e:
@@ -179,7 +195,7 @@ class ResendVerificationView(APIView):
             new_token = EmailVerificationToken.objects.create(user=user)
 
             # Send email again...
-            verification_link = f"http://localhost:3000/verify-email?token={new_token.token}"
+            verification_link = f"http://localhost:5173/verify-email?token={new_token.token}"
             send_mail(
                 subject="Verify your Bank Account",
                 message=f"Welcome! Please verify your email by clicking here: {verification_link}",
@@ -198,17 +214,145 @@ class UserProfileView(APIView):
 
     def get(self, request):
         user = request.user
+
+        accounts = []
+        for acc in user.accounts.all():
+            accounts.append({
+                "id": acc.id,
+                "account_number": acc.number,
+                "account_type": acc.account_type,
+                "balance": acc.balance,
+            })
         return Response({
             "email": user.email,
             "first_name": user.first_name,
             "last_name": user.last_name,
             "phone": user.phone,
+            "bio": user.bio,
             "kyc_tier": user.kyc_tier,
             "verification_step": user.verification_step,
-            # Assuming one account for now
-            "account_number": user.accounts.first().number if user.accounts.exists() else None,
-            "balance": user.accounts.first().balance if user.accounts.exists() else 0.00
+            "accounts": accounts,
+            "profile_pic": request.build_absolute_uri(user.profile_pic.url) if user.profile_pic else None,
         })
+
+class UpdateProfileView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def patch(self, request):
+        user = request.user
+        allowed = ['first_name', 'last_name', 'phone', 'bio']
+        
+        for field in allowed:
+            if field in request.data:
+                setattr(user, field, request.data[field])
+        
+        try:
+            user.save()
+        except Exception as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        # Return the updated profile
+        accounts = [{
+            "id": a.id,
+            "account_number": a.number,
+            "account_type": a.account_type,
+            "balance": a.balance,
+        } for a in user.accounts.all()]
+
+        return Response({
+            "email": user.email,
+            "first_name": user.first_name,
+            "last_name": user.last_name,
+            "phone": user.phone,
+            "bio": user.bio,
+            "kyc_tier": user.kyc_tier,
+            "verification_step": user.verification_step,
+            "accounts": accounts,
+        })
+
+class UploadProfilePicView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        user = request.user
+        pic = request.FILES.get('profile_pic')
+
+        if not pic:
+            return Response({"error": "No file uploaded."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if not pic.name.lower().endswith(('.jpg', '.jpeg', '.png', '.webp')):
+            return Response({"error": "Only JPG, PNG, and WEBP images are allowed."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if pic.size > 5 * 1024 * 1024:
+            return Response({"error": "Image must be under 5MB."}, status=status.HTTP_400_BAD_REQUEST)
+
+        try:
+            with db_transaction.atomic():
+                if user.profile_pic:
+                    user.profile_pic.delete(save=False)
+                user.profile_pic=pic
+                user.save()
+        except Exception as e:
+            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+        return Response({
+            "message": "Profile picture updated.",
+            "profile_pic": request.build_absolute_uri(user.profile_pic.url) if user.profile_pic else None,
+        }, status=status.HTTP_200_OK)
+
+    def delete(self, request):
+        """Allow the user to remove their profile picture."""
+        user = request.user
+        if user.profile_pic:
+            user.profile_pic.delete(save=False)
+            user.profile_pic = None
+            user.save()
+        return Response({"message": "Profile picture removed."}, status=status.HTTP_200_OK)
+
+class DashboardStatsView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+        account_id = request.query_params.get('account_id')
+        now = timezone.now()
+
+        first_day = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        
+        # monthrange returns (weekday_of_first_day, number_of_days_in_month)
+        last_day_num = monthrange(now.year, now.month)[1]
+        last_day = now.replace(day=last_day_num, hour=23, minute=59, second=59, microsecond=999999)
+
+        base_query = Transaction.objects.filter(
+            account__user=user,
+            status=Transaction.Status.SUCCESS,
+            created_at__gte=first_day,
+            created_at__lte=last_day
+        )
+
+        if account_id:
+            base_query = base_query.filter(account_id=account_id)
+
+        total_out = base_query.filter(
+            transaction_type__in=[
+                Transaction.TransactionType.TRANSFER_OUT,
+                Transaction.TransactionType.WITHDRAWAL
+            ]
+        ).aggregate(total=Sum('amount'))['total'] or 0
+
+        # 4. Calculate Total In (Transfers IN + Deposits)
+        total_in = base_query.filter(
+            transaction_type__in=[
+                Transaction.TransactionType.TRANSFER_IN, 
+                Transaction.TransactionType.DEPOSIT
+            ]
+        ).aggregate(total=Sum('amount'))['total'] or 0
+
+        return Response({
+            "total_in": total_in,
+            "total_out": total_out,
+            "month": now.strftime("%B %Y") # e.g., "November 2026"
+        }, status=status.HTTP_200_OK)
 
 class LoginView(APIView):
     def post(self, request):
@@ -219,55 +363,59 @@ class LoginView(APIView):
         ip = request.META.get('REMOTE_ADDR')
         device = request.META.get('HTTP_USER_AGENT', '')
 
-        if not identifier or not account_pin:
-            return Response({"error": "Email/Phone and PIN required."}, status=status.HTTP_400_BAD_REQUEST)
+        try:
+            if not identifier or not account_pin:
+                return Response({"error": "Email/Phone and PIN required."}, status=status.HTTP_400_BAD_REQUEST)
 
-        # If it looks like a phone number, normalize it
-        if identifier and (identifier.startswith('+') or identifier.startswith('234') or identifier.startswith('0')):
-            try:
-                identifier = validate_ng_phone(identifier)
-            except ValidationError:
-                return Response({"error": "Invalid phone number format."}, status=status.HTTP_400_BAD_REQUEST)
+            # If it looks like a phone number, normalize it
+            if identifier and identifier.isdigit() and (identifier.startswith('+') or identifier.startswith('234') or identifier.startswith('0')):
+                try:
+                    identifier = identifier
+                except ValidationError:
+                    return Response({"error": "Invalid phone number format."}, status=status.HTTP_400_BAD_REQUEST)
 
-        user = User.objects.filter(Q(email=identifier) | Q(phone=identifier)).first()
-        if not user:
-            LoginAttempt.objects.create(identifier=identifier, ip_address=ip, device_info=device, was_successful=False)
-            return Response({"error": "Invalid credentials."}, status=status.HTTP_401_UNAUTHORIZED)
+            # user_exist = User.objects.filter(Q(email=identifier) | Q(phone=identifier)).exists()
+            user = User.objects.filter(Q(email=identifier) | Q(phone=identifier)).first()
+            if not user:
+                LoginAttempt.objects.create(identifier=identifier, ip_address=ip, device_info=device, was_successful=False)
+                return Response({"error": "User account not found."}, status=status.HTTP_400_BAD_REQUEST)
 
-        # 2. Check if PIN is locked
-        from django.utils import timezone
-        if user.pin_locked_until and user.pin_locked_until > timezone.now():
-            return Response({"error": "Account temporarily locked due to too many failed attempts."}, status=status.HTTP_403_FORBIDDEN)
+            # 2. Check if PIN is locked
+            from django.utils import timezone
+            if user.pin_locked_until and user.pin_locked_until > timezone.now():
+                return Response({"error": "Account temporarily locked. Try again in 15 minutes."}, status=status.HTTP_403_FORBIDDEN)
 
-        if not user.is_active:
-            return Response({"error": "Please verify your email address first."}, status=status.HTTP_403_FORBIDDEN)
+            if not user.is_active:
+                return Response({"error": "Please verify your email address first."}, status=status.HTTP_403_FORBIDDEN)
 
-        # 3. Verify PIN manually
-        if user.check_account_pin(account_pin):
-            # Success! Reset failed attempts
-            user.pin_attempts = 0
-            user.pin_locked_until = None
-            user.last_login = timezone.now()
-            user.save()
-            
-            LoginAttempt.objects.create(user=user, ip_address=ip, device_info=device, was_successful=True)
+            # 3. Verify PIN manually
+            if user.check_account_pin(account_pin):
+                # Success! Reset failed attempts
+                user.pin_attempts = 0
+                user.pin_locked_until = None
+                user.last_login = timezone.now()
+                user.save()
+                
+                LoginAttempt.objects.create(user=user, ip_address=ip, device_info=device, was_successful=True)
 
-            # Generate JWT Tokens for React/Flutter
-            refresh = RefreshToken.for_user(user)
-            return Response({
-                "access": str(refresh.access_token),
-                "refresh": str(refresh)
-            }, status=status.HTTP_200_OK)
-        else:
-            # Failed PIN
-            user.pin_attempts += 1
-            if user.pin_attempts >= 3:
-                # Lock for 15 minutes
-                user.pin_locked_until = timezone.now() + timezone.timedelta(minutes=15)
-            user.save()
-            
-            LoginAttempt.objects.create(user=user, ip_address=ip, device_info=device, was_successful=False)
-            return Response({"error": "Invalid credentials."}, status=status.HTTP_401_UNAUTHORIZED)
+                # Generate JWT Tokens for React/Flutter
+                refresh = RefreshToken.for_user(user)
+                return Response({
+                    "access": str(refresh.access_token),
+                    "refresh": str(refresh)
+                }, status=status.HTTP_200_OK)
+            else:
+                # Failed PIN
+                user.pin_attempts += 1
+                if user.pin_attempts >= 3:
+                    # Lock for 15 minutes
+                    user.pin_locked_until = timezone.now() + timezone.timedelta(minutes=15)
+                user.save()
+                
+                LoginAttempt.objects.create(user=user, ip_address=ip, device_info=device, was_successful=False)
+                return Response({"error": "Invalid pin."}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            return Response({"error": str(e)}, status=500)
 
 class LogoutView(APIView):
     permission_classes = [IsAuthenticated]
@@ -433,12 +581,20 @@ class TransactionView(APIView):
     def post(self, request):
         sender = request.user
         receiver_account_number = request.data.get('receiver_account_number')
+        sender_account_id = request.data.get('sender_account_id')
         amount = request.data.get('amount')
         transaction_pin = request.data.get('transaction_pin')
         save_as_beneficiary = request.data.get('save_as_beneficiary', False)
 
-        if not all([receiver_account_number, amount, transaction_pin]):
+        if not all([receiver_account_number, sender_account_id, amount, transaction_pin]):
             return Response({"error": "Missing fields."}, status=status.HTTP_400_BAD_REQUEST)
+
+        sender_account = Account.objects.filter(id=sender_account_id, user=sender).first()
+        if not sender_account:
+            return Response({"error": "Sender account not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if not sender_account.is_active:
+            return Response({"error": "This account is inactive."})
 
         if not sender.check_transaction_pin(transaction_pin):
             return Response({"error": "Invalid Transaction PIN."}, status=status.HTTP_401_UNAUTHORIZED)
@@ -447,8 +603,8 @@ class TransactionView(APIView):
             amount_dec = Decimal(amount)
             if amount_dec < 50:
                 raise ValueError("Amount must be greater than 50.")
-        except:
-            return Response({"error": "Invalid amount."}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
         daily_limit = sender.get_daily_transfer_limit()
         amount_sent_today = sender.amount_sent_today()
@@ -456,7 +612,7 @@ class TransactionView(APIView):
         if (amount_sent_today + amount_dec) > daily_limit:
             remaining_limit = daily_limit - amount_sent_today
             error_msg = (
-                f"Transfer failed. You tried to send ₦{amount_dec:,.2f}, but your remaining daily limit is ₦{remaining_limit:,.2f}. "
+                f"Transfer failed. You tried to send ${amount_dec:,.2f}, but your remaining daily limit is ${remaining_limit:,.2f}. "
             )
     
             # Add a helpful nudge if they are on the lowest tier
@@ -471,19 +627,23 @@ class TransactionView(APIView):
         except Account.DoesNotExist:
             return Response({"error": "Receiver account not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        if receiver_account.user == sender:
-            return Response({"error": "Cannot transfer to yourself."}, status=status.HTTP_400_BAD_REQUEST)
+        if receiver_account.user == sender and receiver_account.id == sender_account.id: # type: ignore
+            return Response({"error": "Cannot transfer to the same account."}, status=status.HTTP_400_BAD_REQUEST)
 
-        sender_account = sender.accounts.first()
+        # sender_account = sender.accounts.first()
         if sender_account.balance < amount_dec:
             return Response({"error": "Insufficient funds."}, status=status.HTTP_400_BAD_REQUEST)
 
         if amount_dec >= 10000:
-            otp_obj = OTPVerification.generate_otp_code(sender, OTPVerification.Purpose.TRANSACTION, {
-                "receiver_account_number": receiver_account_number,
-                "amount": str(amount_dec),
-                "save_as_beneficiary": save_as_beneficiary
-            })
+            try:
+                otp_obj = OTPVerification.generate_otp_code(sender, OTPVerification.Purpose.TRANSACTION, {
+                    "sender_account_id": sender_account.id, # type: ignore
+                    "receiver_account_number": receiver_account_number,
+                    "amount": str(amount_dec),
+                    "save_as_beneficiary": save_as_beneficiary
+                })
+            except ValidationError as e:
+                return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
             otp_code = OTPVerification.get_otp_code(otp_obj)
             send_mail(
                 subject="Transaction Authorization Required",
@@ -499,19 +659,18 @@ class TransactionView(APIView):
             }, status=status.HTTP_202_ACCEPTED)
         
 
-        return self._execute_transfer(sender, receiver_account_number, amount, save_as_beneficiary)
+        return self._execute_transfer(sender, sender_account, receiver_account_number, amount, save_as_beneficiary)
 
-    def _execute_transfer(self, sender, receiver_account_number, amount, save_as_beneficiary):
+    def _execute_transfer(self, sender, sender_account, receiver_account_number, amount, save_as_beneficiary):
         try:
             receiver_account = Account.objects.get(number=receiver_account_number)
         except Account.DoesNotExist:
             return Response({"error": "Receiver account not found."}, status=status.HTTP_404_NOT_FOUND)
 
-        if receiver_account.user == sender:
-            return Response({"error": "Cannot transfer to yourself."}, status=status.HTTP_400_BAD_REQUEST)
+        if receiver_account.user == sender and receiver_account.id == sender_account.id: # type: ignore
+            return Response({"error": "Cannot transfer to the same account."}, status=status.HTTP_400_BAD_REQUEST)
 
         amount = Decimal(amount)
-        sender_account = sender.accounts.first() # Assuming they only have one account for now
 
         if sender_account.balance < amount:
             return Response({"error": "Insufficient funds."}, status=status.HTTP_400_BAD_REQUEST)
@@ -590,6 +749,221 @@ class TransactionView(APIView):
             traceback.print_exc() 
             return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
+class ConfirmTransactionOTPView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        sender = request.user
+        otp_code = request.data.get('otp_code')
+
+        if not otp_code:
+            return Response({"error": "OTP code is required."}, status=status.HTTP_400_BAD_REQUEST)
+
+        # 1. Find the latest valid OTP for this user
+        otp_record = OTPVerification.objects.filter(
+            user=sender,
+            purpose=OTPVerification.Purpose.TRANSACTION,
+            is_used=False,
+            expires_at__gt=timezone.now() # Must not be expired
+        ).order_by('-created_at').first()
+
+        if not otp_record:
+            return Response({"error": "No valid pending OTP found, or it has expired."}, status=status.HTTP_400_BAD_REQUEST)
+
+        if otp_record.code != otp_code:
+            return Response({"error": "Invalid OTP."}, status=status.HTTP_401_UNAUTHORIZED)
+
+        # 2. OTP is valid. Mark it as used immediately.
+        otp_record.is_used = True
+        otp_record.save()
+
+        # 3. Extract the transaction payload we saved earlier
+        payload = otp_record.payload
+        if not payload:
+            return Response({"error": "Transaction details missing. Retry transaction."}, status=status.HTTP_400_BAD_REQUEST)
+        
+        sender_account = Account.objects.get(id=payload['sender_account_id'])
+        
+        # 4. Run the transaction
+        # We use the helper method from TransactionView
+        transaction_view_instance = TransactionView()
+        return transaction_view_instance._execute_transfer(
+            sender=sender,
+            sender_account=payload['sender_account'],
+            receiver_account_number=payload['receiver_account_number'],
+            amount=Decimal(payload['amount']),
+            save_as_beneficiary=payload['save_as_beneficiary']
+        )
+
+class TransferPreStageOne(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        sender = request.user
+        receiver_name = request.data.get('receiver_name')
+        receiver_account_number = request.data.get('receiver_account_number')
+        sender_account_id = request.data.get('sender_account_id')
+        amount = request.data.get('amount')
+        transaction_pin = request.data.get('transaction_pin')
+        save_as_beneficiary = request.data.get('save_as_beneficiary', False)
+
+        if not all([receiver_name, receiver_account_number, sender_account_id, amount, transaction_pin]):
+            return Response({"error": "Missing fields."}, status=status.HTTP_400_BAD_REQUEST)
+
+        sender_account = Account.objects.filter(id=sender_account_id, user=sender).first()
+        if not sender_account:
+            return Response({"error": "Sender account not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if not sender_account.is_active:
+            return Response({"error": "This account is inactive."})
+
+        if not receiver_account_number.isdigit():
+            return Response({"error": "Receiver account must be digits."})
+
+        if not sender.check_transaction_pin(transaction_pin):
+            return Response({"error": "Invalid Transaction PIN."}, status=status.HTTP_401_UNAUTHORIZED)
+        
+        try:
+            amount_dec = Decimal(amount)
+            if amount_dec < 50:
+                raise ValueError("Amount must be greater than 50.")
+        except Exception as e:
+            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+
+        daily_limit = sender.get_daily_transfer_limit()
+        amount_sent_today = sender.amount_sent_today()
+        
+        if (amount_sent_today + amount_dec) > daily_limit:
+            remaining_limit = daily_limit - amount_sent_today
+            error_msg = (
+                f"Transfer failed. You tried to send ${amount_dec:,.2f}, but your remaining daily limit is ${remaining_limit:,.2f}. "
+            )
+    
+            # Add a helpful nudge if they are on the lowest tier
+            if sender.kyc_tier == User.KYCTier.TIER_1 or sender.kyc_tier == User.KYCTier.TIER_2:
+                error_msg += "Please complete your KYC to increase your limit."
+            return Response({
+                "error": error_msg
+            }, status=status.HTTP_403_FORBIDDEN)
+
+        if sender_account.balance < amount_dec:
+            return Response({"error": "Insufficient funds."}, status=status.HTTP_400_BAD_REQUEST)
+
+        return Response({"message": "Form validated"}, status=status.HTTP_200_OK)
+
+class TransferStageOne(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        sender = request.user
+        receiver_name = request.data.get('receiver_name')
+        receiver_account_number = request.data.get('receiver_account_number')
+        sender_account_id = request.data.get('sender_account_id')
+        amount = request.data.get('amount')
+
+        sender_account = Account.objects.filter(id=sender_account_id, user=sender).first()
+
+        last_transfer = Transfer.objects.filter(account=sender_account)
+        last_transfer.delete()
+        last_notice = Notice.objects.filter(user=sender)
+        last_notice.delete()
+
+        Transfer.objects.create(
+            account=sender_account,
+            counterparty_name=receiver_name,
+            counterparty_number=receiver_account_number,
+            amount=amount,
+        )
+        Notice.objects.create(
+            user=sender,
+            title="We are waiting to receive the payment.",
+            message="Your transaction will be completed as soon as it's approved.",
+            notice_type="system",
+            is_active=True,
+            on_dashboard=False,
+        )
+        return Response({"message": "Notice Sent."}, status=status.HTTP_200_OK)
+
+class TransferPreStageTwo(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+
+        recent_transfer = Transfer.objects.filter(
+            account__user=user
+        ).exclude(
+            status=Transfer.Status.SUCCESS
+        ).select_related('account', 'account__user').order_by('-created_at').first()
+
+        if not recent_transfer:
+            return Response({"error": "You don't have any pending transactions."}, status=status.HTTP_404_NOT_FOUND)		
+
+        return Response({
+            "message": recent_transfer.stamp.capitalize()
+        }, status=status.HTTP_200_OK)
+
+class TransferStageTwo(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+
+        recent_transfer = Transfer.objects.filter(
+            account__user=user
+        ).exclude(
+            status=Transfer.Status.SUCCESS
+        ).select_related('account', 'account__user').order_by('-created_at').first()
+
+        if not recent_transfer:
+            return Response({"error": "You don't have any pending transactions."}, status=status.HTTP_404_NOT_FOUND)
+
+        serializer = TransferSerializer(recent_transfer)		
+
+        return Response({
+            "message": "Fetch successful",
+            "transfer": serializer.data,
+        }, status=status.HTTP_200_OK)
+
+class TransferPostStageTwo(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+
+        recent_transfer = Transfer.objects.filter(
+            account__user=user
+        ).exclude(
+            status=Transfer.Status.SUCCESS
+        ).select_related('account', 'account__user').order_by('-created_at').first()
+
+        if not recent_transfer:
+            return Response({"error": "You don't have any pending transactions."}, status=status.HTTP_404_NOT_FOUND)
+
+        if recent_transfer.stamp == Transfer.Stamp.UNINITIALIZED:
+            recent_transfer.stamp = Transfer.Stamp.SENT
+            recent_transfer.save()
+
+            recent_notice = Notice.objects.filter(user=user, title="We are waiting to receive the payment.") | Notice.objects.filter(user=user, title="We are waiting to receive the stamp duty.")
+            recent_notice.delete()
+
+            Notice.objects.create(
+                user=user,
+                title="We are waiting to receive the stamp duty.",
+                message="Your transaction will be completed as soon as it's approved.",
+                notice_type="system",
+                is_active=True,
+                on_dashboard=False,
+            )
+            return Response({"message": "Upgraded to sent."}, status=status.HTTP_200_OK)
+        elif recent_transfer.stamp == Transfer.Stamp.SUCCESS:
+            return Response({"message": "Your stamp duty is already confirmed."}, status=status.HTTP_200_OK)
+        else:
+            return Response({
+                "message": "Please wait for approval.",
+                "stamp_stage": recent_transfer.stamp,
+            }, status=status.HTTP_200_OK)
+
 class TransactionHistoryView(APIView):
     permission_classes = [IsAuthenticated]
 
@@ -608,6 +982,30 @@ class TransactionHistoryView(APIView):
         return Response({
             "message": "Fetch successful",
             "transactions": serializer.data, # Pass the serialized JSON data
+        }, status=status.HTTP_200_OK)
+
+class SpecificTransactionView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, id): # Changed to GET
+        user = request.user
+        
+        # Query the transaction for the current user by id
+        # We use select_related to optimize the database query (prevents N+1 problem)
+        transaction = Transaction.objects.filter(
+            account__user=user,
+            id=id
+        ).select_related('account', 'counterparty_account').first() 
+
+        if not transaction:
+            return Response({"error": "Transaction not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        # Pass the QuerySet to the serializer
+        serializer = TransactionSerializer(transaction)
+
+        return Response({
+            "message": "Fetch successful",
+            "transaction": serializer.data, # Pass the serialized JSON data
         }, status=status.HTTP_200_OK)
 
 class BeneficiaryListView(generics.ListAPIView):
@@ -631,7 +1029,7 @@ class SaveFromReceiptView(APIView):
 
         target_account = Account.objects.filter(number=account_number).first()
         if not target_account:
-             return Response({"error": "Account not found."}, status=status.HTTP_404_NOT_FOUND)
+            return Response({"error": "Account not found."}, status=status.HTTP_404_NOT_FOUND)
 
         has_transacted = Transaction.objects.filter(
             account__user=user,
@@ -677,49 +1075,6 @@ class BeneficiaryDeleteView(APIView):
         
         return Response({"message": "Beneficiary removed successfully."}, status=status.HTTP_204_NO_CONTENT)
 
-class ConfirmTransactionOTPView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def post(self, request):
-        sender = request.user
-        otp_code = request.data.get('otp_code')
-
-        if not otp_code:
-            return Response({"error": "OTP code is required."}, status=status.HTTP_400_BAD_REQUEST)
-
-        # 1. Find the latest valid OTP for this user
-        otp_record = OTPVerification.objects.filter(
-            user=sender,
-            purpose=OTPVerification.Purpose.TRANSACTION,
-            is_used=False,
-            expires_at__gt=timezone.now() # Must not be expired
-        ).order_by('-created_at').first()
-
-        if not otp_record:
-            return Response({"error": "No valid pending OTP found, or it has expired."}, status=status.HTTP_400_BAD_REQUEST)
-
-        if otp_record.code != otp_code:
-            return Response({"error": "Invalid OTP."}, status=status.HTTP_401_UNAUTHORIZED)
-
-        # 2. OTP is valid. Mark it as used immediately.
-        otp_record.is_used = True
-        otp_record.save()
-
-        # 3. Extract the transaction payload we saved earlier
-        payload = otp_record.payload
-        if not payload:
-            return Response({"error": "Transaction details missing. Retry transaction."}, status=status.HTTP_400_BAD_REQUEST)
-        
-        # 4. Run the transaction
-        # We use the helper method from TransactionView
-        transaction_view_instance = TransactionView()
-        return transaction_view_instance._execute_transfer(
-            sender=sender,
-            receiver_account_number=payload['receiver_account_number'],
-            amount=Decimal(payload['amount']),
-            save_as_beneficiary=payload['save_as_beneficiary']
-        )
-
 class APinResetOTPRequest(APIView):
     def post(self, request):
         identifier = request.data.get('identifier')
@@ -727,32 +1082,54 @@ class APinResetOTPRequest(APIView):
         if not identifier:
             return Response({"error": "Email/Phone required"})
 
-        user = process_pin_reset_request(identifier)
-        if user:
-            send_reset_otp(user, OTPVerification.Purpose.ACCOUNT_PIN_RESET, "Account Pin Reset", "Your OTP for your account pin reset is")
+        try:
+            user = process_pin_reset_request(identifier)
+            if user:
+                send_reset_otp(user, OTPVerification.Purpose.ACCOUNT_PIN_RESET, "Account Pin Reset", "Your OTP for your account pin reset is")
 
-        return Response({"message": "If this account exists, an OTP has been sent."}, status=status.HTTP_200_OK)
+            return Response({"message": "If this account exists, an OTP has been sent."}, status=status.HTTP_200_OK)
+        except Exception as e:
+            import traceback
+            traceback.print_exc() 
+            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 class APinConfirmOTPRequest(APIView):
     def post(self, request):
         identifier = request.data.get('identifier')
         otp_code = request.data.get('otp_code')
         new_pin = request.data.get('new_pin')
+        confirm_pin = request.data.get('confirm_pin')
 
-        if not all([identifier, otp_code, new_pin]):
+        if not all([identifier, otp_code, new_pin, confirm_pin]):
             return Response({"error": "Missing fields."}, status=status.HTTP_400_BAD_REQUEST)
 
-        user = process_pin_reset_request(identifier)
-        if not user:
-            return Response({"error": "Invalid OTP or identifier."}, status=status.HTTP_400_BAD_REQUEST)
-
         try:
-            # If this fails, it jumps to the except block
-            validate_and_set_new_pin(user, otp_code, OTPVerification.Purpose.ACCOUNT_PIN_RESET, new_pin, 6, "account")
-            return Response({"message": "Account Pin changed successfully."}, status=status.HTTP_200_OK)
-        except ValidationError as e:
-            # This catches the error from the helper and returns a 400
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            user = process_pin_reset_request(identifier)
+            if not user:
+                return Response({"error": "Invalid OTP or identifier."}, status=status.HTTP_400_BAD_REQUEST)
+
+            try:
+                # If this fails, it jumps to the except block
+                validate_and_set_new_pin(user, otp_code, OTPVerification.Purpose.ACCOUNT_PIN_RESET, new_pin, confirm_pin, 6, "account")
+                return Response({"message": "Account Pin changed successfully."}, status=status.HTTP_200_OK)
+            except ValidationError as e:
+                # This catches the error from the helper and returns a 400
+                detail = e.message # type: ignore
+                if isinstance(detail, list):
+                    msg = str(detail[0])
+                if isinstance(detail, dict):
+                    # e.g. {"error": ["..."]} or {"otp_code": ["..."]}
+                    first_key = next(iter(detail))
+                    first_val = detail[first_key] # type: ignore
+                    msg = str(first_val[0] if isinstance(first_val, list) else first_val)
+                else:
+                    msg = str(detail)
+
+                return Response({"error": msg}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 class TPinResetOTPRequest(APIView):
     def post(self, request):
@@ -761,34 +1138,50 @@ class TPinResetOTPRequest(APIView):
         if not identifier:
             return Response({"error": "Email/Phone required"})
 
-        user = process_pin_reset_request(identifier)
-        if user:
-            send_reset_otp(user, OTPVerification.Purpose.TRANSACTION_PIN_RESET, "Transaction Pin Reset", "Your OTP for your transaction pin reset is")
+        try:
+            user = process_pin_reset_request(identifier)
+            if user:
+                send_reset_otp(user, OTPVerification.Purpose.TRANSACTION_PIN_RESET, "Transaction Pin Reset", "Your OTP for your transaction pin reset is")
 
-        return Response({"message": "If this account exists, an OTP has been sent."}, status=status.HTTP_200_OK)
+            return Response({"message": "If this account exists, an OTP has been sent."}, status=status.HTTP_200_OK)
+        except Exception as e:
+            import traceback
+            traceback.print_exc() 
+            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
 
 class TPinConfirmOTPRequest(APIView):
     def post(self, request):
         identifier = request.data.get('identifier')
         otp_code = request.data.get('otp_code')
         new_pin = request.data.get('new_pin')
+        confirm_pin = request.data.get('confirm_pin')
 
-        if not all([identifier, otp_code, new_pin]):
+        if not all([identifier, otp_code, new_pin, confirm_pin]):
             return Response({"error": "Missing fields."}, status=status.HTTP_400_BAD_REQUEST)
 
-        user = process_pin_reset_request(identifier)
-        if not user:
-            return Response({"error": "Invalid OTP or identifier."}, status=status.HTTP_400_BAD_REQUEST)
-
         try:
-            # If this fails, it jumps to the except block
-            validate_and_set_new_pin(user, otp_code, OTPVerification.Purpose.TRANSACTION_PIN_RESET, new_pin, 4, "transaction")
-            return Response({"message": "Account Pin changed successfully."}, status=status.HTTP_200_OK)
-        except ValidationError as e:
-            # This catches the error from the helper and returns a 400
-            return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+            user = process_pin_reset_request(identifier)
+            if not user:
+                return Response({"error": "Invalid OTP or identifier."}, status=status.HTTP_400_BAD_REQUEST)
+
+            try:
+                # If this fails, it jumps to the except block
+                validate_and_set_new_pin(user, otp_code, OTPVerification.Purpose.TRANSACTION_PIN_RESET, new_pin, confirm_pin, 4, "transaction")
+                return Response({"message": "Transaction Pin changed successfully."}, status=status.HTTP_200_OK)
+            except ValidationError as e:
+                # This catches the error from the helper and returns a 400
+                return Response({"error": str(e)}, status=status.HTTP_400_BAD_REQUEST)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+class SubscribeThrottle(AnonRateThrottle):
+    rate = '5/minute'
 
 class SubscribeView(APIView):
+    throttle_classes = [SubscribeThrottle]
+    
     def post(self, request):
         email = request.data.get('email')
         if not email:
@@ -799,17 +1192,26 @@ class SubscribeView(APIView):
         
         if created:
             # Optional: Send a welcome email to the user
-            send_mail(
-                subject="Welcome to Gordon's Ledger",
-                message="Thanks for subscribing!",
-                from_email=settings.DEFAULT_FROM_EMAIL,
-                recipient_list=[email],
-                fail_silently=True,
-            )
+            try:
+                send_mail(
+                    subject="Welcome to Gordon's Ledger",
+                    message="Thanks for subscribing!",
+                    from_email=f"Gordon's Ledger <{settings.DEFAULT_FROM_EMAIL}>",
+                    recipient_list=[email],
+                    fail_silently=False,
+                )
+                return Response({"message": "Subscribed successfully."}, status=status.HTTP_201_CREATED)
+            except Exception as e:
+                print(f"NEWSLETTER FORM ERROR: {str(e)}")
+                return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+        return Response({"message": "Subscribed successfully." if created else "You are already subscribed."}, status=status.HTTP_201_CREATED)
             
-        return Response({"message": "Subscribed successfully."}, status=status.HTTP_201_CREATED)
+class ContactThrottle(AnonRateThrottle):
+    rate = '3/hour'
 
 class ContactView(APIView):
+    throttle_classes = [ContactThrottle]
+
     def post(self, request):
         email = request.data.get('email')
         subject = request.data.get('subject')
@@ -823,7 +1225,7 @@ class ContactView(APIView):
         email_message = EmailMessage(
             subject=f"Contact Form: {subject}",
             body=f"From: {email}\n\n{message}",
-            from_email=settings.DEFAULT_FROM_EMAIL,
+            from_email=f"Gordon's Ledger <{settings.DEFAULT_FROM_EMAIL}>",
             to=[settings.DEFAULT_FROM_EMAIL], # Send to yourself
             reply_to=[email], # When you click "Reply", it replies to the user!
         )
@@ -832,7 +1234,35 @@ class ContactView(APIView):
             email_message.send(fail_silently=False)
             return Response({"message": "Message sent successfully."}, status=status.HTTP_200_OK)
         except Exception as e:
+            print(f"CONTACT FORM ERROR: {str(e)}")
             return Response({"error": str(e)}, status=status.HTTP_500_INTERNAL_SERVER_ERROR)
+
+class NoticeListView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        user = request.user
+
+        # Fetch all notices for this user: personal + global
+        notices_qs = Notice.objects.filter(
+            Q(user=user) | Q(user__isnull=True),
+            is_active=True
+        ).order_by("-created_at")
+
+        visible_notices = []
+        for notice in notices_qs:
+            # EXTRA CHECK: tier filter
+            # If target_tiers is empty -> show to all tiers
+            # If it has values -> only show if user's tier is in it
+            if notice.target_tiers and user.kyc_tier not in notice.target_tiers:
+                continue
+            visible_notices.append(notice)
+
+        # 2. Fetch broadcast notices from the Admin
+        serializer = NoticeSerializer(visible_notices, many=True)
+
+        return Response({"notices": serializer.data}, status=status.HTTP_200_OK)
+
 
 
 

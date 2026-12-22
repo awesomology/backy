@@ -5,3 +5,4 @@ __pycache__/
 funcvenv/
 db.sqlite3
 media/
+test.py
