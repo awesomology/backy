@@ -133,7 +133,8 @@ class SignupView(APIView):
                 token_obj = EmailVerificationToken.objects.create(user=user)
 
                 # 2. Send the email
-                verification_link = f"http://localhost:5173/verify-email?token={token_obj.token}"
+                verification_link = f"http://gordonsledger.netlify.app/verify-email?token={token_obj.token}"
+                # verification_link = f"http://localhost:5173/verify-email?token={token_obj.token}"
                 send_mail(
                     subject="Verify your Bank Account",
                     message=f"Welcome! Please verify your email by clicking here: {verification_link}",
@@ -195,7 +196,8 @@ class ResendVerificationView(APIView):
             new_token = EmailVerificationToken.objects.create(user=user)
 
             # Send email again...
-            verification_link = f"http://localhost:5173/verify-email?token={new_token.token}"
+            verification_link = f"http://gordonsledger.netlify.app/verify-email?token={new_token.token}"
+            # verification_link = f"http://localhost:5173/verify-email?token={new_token.token}"
             send_mail(
                 subject="Verify your Bank Account",
                 message=f"Welcome! Please verify your email by clicking here: {verification_link}",
